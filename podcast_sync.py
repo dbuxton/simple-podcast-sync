@@ -26,18 +26,18 @@ from typing import List, Dict, Optional, Tuple
 from datetime import datetime, timedelta
 
 from textual.app import App, ComposeResult
-from textual.containers import Container, Horizontal, Vertical
+from textual.screen import Screen
+from textual.containers import Container, Horizontal, Vertical, VerticalScroll
 from textual.widgets import (
     Header,
     Footer,
     Static,
-    ListView,
-    ListItem,
     Button,
     Checkbox,
     Label,
 )
 from textual.binding import Binding
+from textual.message import Message
 from rich.text import Text
 from rich.console import Console
 
@@ -64,7 +64,6 @@ class PodcastEpisode:
         self.podcast = podcast
         self.file_path = file_path
         self.date_added = date_added
-        self.selected = False
 
     def __str__(self):
         return f"{self.podcast}: {self.title}"
@@ -87,7 +86,6 @@ class DeviceFile:
     def __init__(self, name: str, path: str):
         self.name = name
         self.path = path
-        self.keep = False  # Default: remove
 
     @property
     def size_mb(self) -> float:
@@ -148,7 +146,7 @@ class PodcastLibrary:
             # Query for downloaded episodes with podcast info
             # Use ZDOWNLOADDATE instead of ZDATEDOWNLOADED and check for ZASSETURL
             query = """
-            SELECT 
+            SELECT
                 e.ZTITLE as episode_title,
                 p.ZTITLE as podcast_title,
                 e.ZASSETURL as file_url,
@@ -156,7 +154,7 @@ class PodcastLibrary:
                 e.ZLASTDATEPLAYED as last_played
             FROM ZMTEPISODE e
             JOIN ZMTPODCAST p ON e.ZPODCAST = p.Z_PK
-            WHERE e.ZASSETURL IS NOT NULL 
+            WHERE e.ZASSETURL IS NOT NULL
             AND e.ZASSETURL != ''
             AND e.ZDOWNLOADDATE IS NOT NULL
             ORDER BY e.ZDOWNLOADDATE DESC
@@ -396,140 +394,273 @@ class DeviceManager:
             return False
 
 
-class PodcastListItem(ListItem):
-    """A list item for a podcast episode."""
+# ============================================================================
+# TUI Components - Refactored using proper Textual patterns
+# ============================================================================
 
-    def __init__(self, episode: PodcastEpisode):
+
+class EpisodeCheckbox(Horizontal):
+    """A single episode checkbox item."""
+
+    def __init__(self, episode: PodcastEpisode, episode_id: int):
         super().__init__()
         self.episode = episode
+        self.episode_id = episode_id
 
     def compose(self) -> ComposeResult:
-        yield Checkbox(self.episode.title, value=self.episode.selected)
+        checkbox = Checkbox(
+            f"{self.episode.podcast}: {self.episode.title}",
+            value=False,
+            id=f"ep-{self.episode_id}"
+        )
+        yield checkbox
         yield Label(
-            f"  {self.episode.podcast} - {self.episode.date_added.strftime('%Y-%m-%d')}"
+            f"({self.episode.date_added.strftime('%Y-%m-%d')})",
+            classes="episode-date"
         )
 
-    def on_checkbox_changed(self, event: Checkbox.Changed) -> None:
-        """Called when the checkbox is toggled."""
-        self.episode.selected = event.value
-        logging.info(
-            f"Episode '{self.episode.title}' selection changed to {event.value}"
-        )
 
-    def on_click(self) -> None:
-        """Called when the list item is clicked to toggle the checkbox."""
-        checkbox = self.query_one(Checkbox)
-        checkbox.toggle()
+class DeviceFileCheckbox(Horizontal):
+    """A single device file checkbox item."""
 
-
-class DeviceFileListItem(ListItem):
-    """A list item for a file on the device."""
-
-    def __init__(self, device_file: DeviceFile):
+    def __init__(self, device_file: DeviceFile, file_id: int):
         super().__init__()
         self.device_file = device_file
+        self.file_id = file_id
 
     def compose(self) -> ComposeResult:
-        yield Checkbox(self.device_file.name, value=self.device_file.keep)
-        yield Label(f"  {self.device_file.size_mb:.2f} MB")
-
-    def on_checkbox_changed(self, event: Checkbox.Changed) -> None:
-        """Called when the checkbox is toggled."""
-        self.device_file.keep = event.value
-        logging.info(
-            f"Device file '{self.device_file.name}' keep status changed to {event.value}"
+        checkbox = Checkbox(
+            self.device_file.name,
+            value=False,
+            id=f"df-{self.file_id}"
+        )
+        yield checkbox
+        yield Label(
+            f"({self.device_file.size_mb:.2f} MB)",
+            classes="file-size"
         )
 
-    def on_click(self) -> None:
-        """Called when the list item is clicked to toggle the checkbox."""
-        checkbox = self.query_one(Checkbox)
-        checkbox.toggle()
 
-
-class EpisodeSelectionScreen(Container):
+class EpisodeSelectionScreen(Screen):
     """Screen for selecting episodes to copy to device."""
+
+    BINDINGS = [
+        Binding("q", "quit", "Quit"),
+        Binding("enter", "continue", "Continue"),
+    ]
 
     def __init__(self, episodes: List[PodcastEpisode]):
         super().__init__()
         self.episodes = episodes
 
     def compose(self) -> ComposeResult:
-        yield Static(
-            "Select podcasts to copy to device (Space to toggle, Enter to continue):",
-            classes="header",
+        yield Header()
+        yield Container(
+            Static(
+                "Select podcasts to copy to device (Space to toggle, Enter to continue):",
+                classes="screen-title",
+            ),
+            VerticalScroll(
+                *[EpisodeCheckbox(ep, i) for i, ep in enumerate(self.episodes)],
+                id="episode-list"
+            ),
+            Horizontal(
+                Button("Continue", variant="primary", id="continue-btn"),
+                classes="button-bar"
+            ),
+            id="main-container"
         )
+        yield Footer()
 
-        items = []
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        """Handle button press."""
+        if event.button.id == "continue-btn":
+            self.action_continue()
+
+    def action_continue(self) -> None:
+        """Continue to device files screen."""
+        # Collect selected episodes
+        selected_episodes = []
         for i, episode in enumerate(self.episodes):
-            items.append(PodcastListItem(episode))
+            try:
+                checkbox = self.query_one(f"#ep-{i}", Checkbox)
+                if checkbox.value:
+                    selected_episodes.append(episode)
+            except Exception as e:
+                logging.error(f"Error reading checkbox ep-{i}: {e}")
+                continue
 
-        yield ListView(*items, id="episode-list")
-        yield Button("Continue", id="continue-btn", variant="primary")
+        logging.info(f"Selected {len(selected_episodes)} episodes")
+
+        # Pass selected episodes to the app
+        self.app.selected_episodes = selected_episodes
+        self.app.push_screen(DeviceFilesScreen(self.app.device_files))
+
+    def action_quit(self) -> None:
+        """Quit the application."""
+        self.app.exit(message="Cancelled by user.")
 
 
-class DeviceFilesScreen(Container):
+class DeviceFilesScreen(Screen):
     """Screen for managing files on device."""
+
+    BINDINGS = [
+        Binding("q", "quit", "Quit"),
+        Binding("enter", "apply", "Apply Changes"),
+    ]
 
     def __init__(self, device_files: List[DeviceFile]):
         super().__init__()
         self.device_files = device_files
 
     def compose(self) -> ComposeResult:
-        yield Static(
-            "Manage files on device (Space to keep, default is remove):",
-            classes="header",
+        yield Header()
+        yield Container(
+            Static(
+                "Select files to KEEP on device (Space to toggle, unmarked files will be deleted):",
+                classes="screen-title",
+            ),
+            VerticalScroll(
+                *[DeviceFileCheckbox(df, i) for i, df in enumerate(self.device_files)],
+                id="device-list"
+            ),
+            Horizontal(
+                Button("Apply Changes", variant="primary", id="apply-btn"),
+                classes="button-bar"
+            ),
+            id="main-container"
         )
+        yield Footer()
 
-        items = []
-        for device_file in self.device_files:
-            items.append(DeviceFileListItem(device_file))
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        """Handle button press."""
+        if event.button.id == "apply-btn":
+            self.action_apply()
 
-        yield ListView(*items, id="device-list")
-        yield Button("Apply Changes", id="apply-btn", variant="primary")
+    def action_apply(self) -> None:
+        """Apply changes and move to unmount screen."""
+        # Collect files to keep
+        files_to_keep = []
+        for i, device_file in enumerate(self.device_files):
+            try:
+                checkbox = self.query_one(f"#df-{i}", Checkbox)
+                if checkbox.value:
+                    files_to_keep.append(device_file)
+            except Exception as e:
+                logging.error(f"Error reading checkbox df-{i}: {e}")
+                continue
+
+        logging.info(f"Keeping {len(files_to_keep)} files, deleting {len(self.device_files) - len(files_to_keep)}")
+
+        # Pass files to keep to the app
+        self.app.files_to_keep = files_to_keep
+
+        # Switch to applying changes (this exits TUI and performs operations)
+        self.app.pop_screen()
+        self.app.exit(message="APPLY_CHANGES")
+
+    def action_quit(self) -> None:
+        """Quit the application."""
+        self.app.exit(message="Cancelled by user.")
 
 
-class UnmountScreen(Container):
+class UnmountScreen(Screen):
     """Screen for asking to unmount the device."""
 
+    BINDINGS = [
+        Binding("y", "unmount", "Unmount"),
+        Binding("n", "keep_mounted", "Keep Mounted"),
+    ]
+
     def compose(self) -> ComposeResult:
-        yield Static("Sync complete. Unmount the device?", classes="header")
-        yield Horizontal(
-            Button("Unmount", id="unmount-btn", variant="primary"),
-            Button("Keep Mounted", id="keep-mounted-btn"),
+        yield Header()
+        yield Container(
+            Static("Sync complete. Unmount the device?", classes="screen-title"),
+            Horizontal(
+                Button("Unmount", variant="primary", id="unmount-btn"),
+                Button("Keep Mounted", id="keep-mounted-btn"),
+                classes="button-bar-center"
+            ),
+            id="main-container"
         )
+        yield Footer()
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        """Handle button press."""
+        if event.button.id == "unmount-btn":
+            self.action_unmount()
+        elif event.button.id == "keep-mounted-btn":
+            self.action_keep_mounted()
+
+    def action_unmount(self) -> None:
+        """Unmount and exit."""
+        self.app.exit(message="UNMOUNT")
+
+    def action_keep_mounted(self) -> None:
+        """Keep mounted and exit."""
+        self.app.exit(message="KEEP_MOUNTED")
 
 
 class PodcastSyncApp(App):
     """Main application for podcast syncing."""
 
     CSS = """
-    .header {
-        padding: 1;
-        background: $primary;
-        color: $text;
-        text-align: center;
+    Screen {
+        align: center middle;
     }
 
-    ListView {
-        height: 1fr;
+    #main-container {
+        width: 90%;
+        height: 90%;
         border: solid $primary;
+        padding: 1;
+    }
+
+    .screen-title {
+        text-align: center;
+        background: $primary;
+        color: $text;
+        padding: 1;
+        margin-bottom: 1;
+    }
+
+    VerticalScroll {
+        height: 1fr;
+        border: solid $accent;
+        margin: 1;
+        padding: 1;
+    }
+
+    .button-bar {
+        height: auto;
+        align: center middle;
+        margin-top: 1;
+    }
+
+    .button-bar-center {
+        height: auto;
+        align: center middle;
+        margin-top: 1;
     }
 
     Button {
-        margin: 1;
+        margin: 0 1;
     }
-    
-    Horizontal {
-        align: center middle;
+
+    EpisodeCheckbox, DeviceFileCheckbox {
         height: auto;
+        padding: 0 1;
+    }
+
+    .episode-date, .file-size {
+        color: $text-muted;
+        margin-left: 1;
+    }
+
+    Checkbox {
+        width: 1fr;
     }
     """
-
-    BINDINGS = [
-        Binding("q", "quit", "Quit"),
-        Binding("space", "toggle_item", "Toggle"),
-        Binding("enter", "continue_action", "Continue"),
-    ]
 
     def __init__(self):
         super().__init__()
@@ -537,130 +668,88 @@ class PodcastSyncApp(App):
         self.device = DeviceManager()
         self.episodes = []
         self.device_files = []
-        self.current_screen = "episodes"
-
-    def compose(self) -> ComposeResult:
-        yield Header()
-        yield Container(id="main-content")
-        yield Footer()
+        self.selected_episodes = []
+        self.files_to_keep = []
 
     def on_mount(self) -> None:
         """Initialize the app when mounted."""
+        # Check device connection
         if not self.device.is_connected():
             self.exit(
                 message="XTRAINERZ device not found. Please connect the device and try again."
             )
             return
 
+        # Load episodes
         self.episodes = self.library.get_recent_podcasts()
         if not self.episodes:
             self.exit(message="No recent podcasts found in Apple Podcasts library.")
             return
 
-        self.show_episode_selection()
-
-    def show_episode_selection(self):
-        """Show the episode selection screen."""
-        self.current_screen = "episodes"
-        main_content = self.query_one("#main-content")
-        main_content.remove_children()
-        main_content.mount(EpisodeSelectionScreen(self.episodes))
-
-    def show_device_files(self):
-        """Show the device files management screen."""
-        self.current_screen = "device"
+        # Load device files
         self.device_files = self.device.get_device_files()
-        main_content = self.query_one("#main-content")
-        main_content.remove_children()
-        main_content.mount(DeviceFilesScreen(self.device_files))
 
-    def show_unmount_screen(self):
-        """Show the unmount confirmation screen."""
-        self.current_screen = "unmount"
-        main_content = self.query_one("#main-content")
-        main_content.remove_children()
-        main_content.mount(UnmountScreen())
-
-    def action_toggle_item(self):
-        """Toggle the selected item by toggling the checkbox of the highlighted item."""
-        if self.current_screen == "episodes":
-            list_view = self.query_one("#episode-list")
-            if list_view.highlighted_child:
-                list_view.highlighted_child.query_one(Checkbox).toggle()
-
-        elif self.current_screen == "device":
-            list_view = self.query_one("#device-list")
-            if list_view.highlighted_child:
-                list_view.highlighted_child.query_one(Checkbox).toggle()
-
-    def action_continue_action(self):
-        """Continue to next screen or apply changes."""
-        logging.info(
-            f"action_continue_action triggered on screen: {self.current_screen}"
-        )
-        try:
-            if self.current_screen == "episodes":
-                self.show_device_files()
-            elif self.current_screen == "device":
-                self.apply_changes()
-        except Exception as e:
-            logging.exception("Error in action_continue_action")
-            self.exit(f"An error occurred: {e}")
-
-    def on_button_pressed(self, event: Button.Pressed) -> None:
-        """Handle button presses."""
-        logging.info(f"Button pressed: {event.button.id}")
-        try:
-            if event.button.id == "continue-btn":
-                self.show_device_files()
-            elif event.button.id == "apply-btn":
-                self.apply_changes()
-            elif event.button.id == "unmount-btn":
-                self.device.unmount()
-                self.exit("Device unmounted. Bye!")
-            elif event.button.id == "keep-mounted-btn":
-                self.exit("Sync complete. Device remains mounted.")
-        except Exception as e:
-            logging.exception("Error in on_button_pressed")
-            self.exit(f"An error occurred: {e}")
-
-    def apply_changes(self):
-        """Apply the selected changes and then ask to unmount."""
-        logging.info("apply_changes called")
-        console.print("\n[bold]Applying changes...[/bold]")
-
-        selected_episodes = [e for e in self.episodes if e.selected]
-        logging.info(f"Found {len(selected_episodes)} selected episodes.")
-        console.print(
-            f"Found {len(selected_episodes)} out of {len(self.episodes)} total episodes selected for copying."
-        )
-
-        copied_count = 0
-        if selected_episodes:
-            for episode in selected_episodes:
-                if self.device.copy_episode(episode):
-                    copied_count += 1
-        else:
-            logging.warning("No episodes were selected to copy.")
-            console.print("No episodes were selected to copy.")
-
-        console.print(f"\nCopied {copied_count} new episodes.")
-
-        deleted_count = 0
-        for device_file in self.device_files:
-            if not device_file.keep:
-                if self.device.delete_file(device_file):
-                    deleted_count += 1
-        console.print(f"Deleted {deleted_count} old episodes.")
-        logging.info(f"Sync complete. Copied: {copied_count}, Deleted: {deleted_count}")
-
-        self.show_unmount_screen()
+        # Start with episode selection screen
+        self.push_screen(EpisodeSelectionScreen(self.episodes))
 
 
 def main():
     """Main entry point."""
     app = PodcastSyncApp()
-    app.run()
+    result = app.run()
+
+    # Handle post-TUI operations based on exit message
+    if result == "APPLY_CHANGES":
+        console.print("\n[bold]Applying changes...[/bold]")
+
+        # Copy selected episodes
+        copied_count = 0
+        if app.selected_episodes:
+            console.print(f"\nCopying {len(app.selected_episodes)} episodes...")
+            for episode in app.selected_episodes:
+                if app.device.copy_episode(episode):
+                    copied_count += 1
+        else:
+            console.print("No episodes selected to copy.")
+
+        console.print(f"\n[green]Copied {copied_count} episodes.[/green]")
+
+        # Delete files not marked to keep
+        deleted_count = 0
+        files_to_delete = [f for f in app.device_files if f not in app.files_to_keep]
+
+        if files_to_delete:
+            console.print(f"\nDeleting {len(files_to_delete)} files...")
+            for device_file in files_to_delete:
+                if app.device.delete_file(device_file):
+                    deleted_count += 1
+        else:
+            console.print("No files to delete.")
+
+        console.print(f"[yellow]Deleted {deleted_count} files.[/yellow]")
+
+        logging.info(f"Sync complete. Copied: {copied_count}, Deleted: {deleted_count}")
+
+        # Ask about unmounting
+        unmount_app = App()
+        unmount_app.push_screen(UnmountScreen())
+        unmount_result = unmount_app.run()
+
+        if unmount_result == "UNMOUNT":
+            app.device.unmount()
+            console.print("[green]Device unmounted. Done![/green]")
+        else:
+            console.print("[blue]Device remains mounted. Done![/blue]")
+
+    elif result and result.startswith("XTRAINERZ") or result and result.startswith("No recent"):
+        # Error messages from initial checks
+        console.print(f"[red]{result}[/red]")
+    elif result == "Cancelled by user.":
+        console.print("[yellow]Operation cancelled.[/yellow]")
+    else:
+        # Any other message
+        if result:
+            console.print(result)
 
 
 if __name__ == "__main__":
