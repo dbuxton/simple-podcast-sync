@@ -1,84 +1,99 @@
 # Simple Podcast Sync for Aftershokz XTRAINERZ
 
-A CLI tool to sync podcasts from your Apple Podcasts library to your Aftershokz XTRAINERZ device with a nice text-based user interface.
+Plug in your XTRAINERZ, see your Apple Podcasts library side-by-side with
+what's already on the device, queue new episodes, mark old ones for deletion,
+set the playback order, then sync and eject — all from one TUI.
 
 ## Features
 
-- 📱 Automatically detects connected XTRAINERZ device
-- 🎧 Reads your Apple Podcasts library from SQLite database
-- 📋 Shows last 10 downloaded podcasts for selection
-- 🗂️ Manages existing files on device (keep/remove)
-- 🔄 Copies selected episodes and removes unwanted files
-- 💾 Safely unmounts device after completion
-- ✨ Beautiful TUI interface with minimal typing required
+- 🔌 **Waits for the device** — start the app any time; it proceeds automatically
+  when the XTRAINERZ mounts (or install the optional auto-launch agent so
+  plugging in the device opens the app for you)
+- 📚 **Library vs device view** — recent Apple Podcasts downloads on the left,
+  device contents on the right; episodes already on the device are marked
+- ➕ **Queue / unqueue** new episodes with a single keypress
+- 🗑️ **Mark old files for deletion** (default is keep — nothing is deleted
+  unless you say so)
+- 🔀 **Reorder playback** — files are written to the device in your chosen
+  order (FAT directory order) and prefixed `01_`, `02_`, … so the order sticks
+- ⏩ **Optional 2x speed** — episodes are converted with ffmpeg (pitch
+  preserved); toggle with `x` or disable with `--no-speedup`
+- 📊 **Live sync progress** with a log, then **optional eject**
 
 ## Requirements
 
-- macOS (tested on modern versions)
-- Python 3.7+
-- Aftershokz XTRAINERZ device connected and mounted as "XTRAINERZ"
+- macOS
+- Python 3.9+
+- `pip install -r requirements.txt` (Textual + Rich)
+- `ffmpeg` on your PATH if you use 2x speed (`brew install ffmpeg`)
 - Apple Podcasts app with downloaded episodes
-
-## Installation
-
-1. Clone or download this repository
-2. Install dependencies:
-   ```bash
-   pip install -r requirements.txt
-   ```
+- XTRAINERZ that mounts as `/Volumes/XTRAINERZ`
 
 ## Usage
 
-1. Connect your Aftershokz XTRAINERZ device to your Mac
-2. Ensure it's mounted (should appear as "XTRAINERZ" in Finder)
-3. Test database access first:
-   ```bash
-   python test_podcasts.py
-   ```
-4. Run the sync tool:
-   ```bash
-   python podcast_sync.py
-   ```
+```bash
+python3 podcast_sync.py
+```
 
-## How it works
+Plug in the device before or after starting — the app waits for it.
 
-1. **Episode Selection**: Browse your 10 most recent podcast downloads and select which ones to copy
-2. **Device Management**: Review files currently on your device and choose which to keep or remove
-3. **Sync**: The tool copies new episodes and removes unwanted files
-4. **Cleanup**: Safely unmounts the device
+### Keys
 
-## Controls
+| Key | Where | Action |
+| --- | --- | --- |
+| `↑` / `↓` | either pane | move the highlight |
+| `space` / `enter` | library pane | queue / unqueue an episode |
+| `space` / `enter` | device pane | toggle delete (existing) or unqueue (new) |
+| `[` / `]` (or `ctrl+↑`/`ctrl+↓`) | device pane | move item up / down the play order |
+| `tab` | anywhere | switch pane |
+| `x` | anywhere | toggle 2x speed conversion |
+| `s` | anywhere | sync |
+| `r` | anywhere | rescan library + device |
+| `q` | anywhere | quit |
 
-- **Arrow keys**: Navigate lists
-- **Space**: Toggle selection (select/deselect episodes, keep/remove files)
-- **Enter**: Continue to next screen or apply changes
-- **Q**: Quit application
+After a sync you're offered **Eject device** / **Keep mounted** / **Back**.
 
-## Supported Audio Formats
+### Options
 
-- MP3 (.mp3)
-- M4A (.m4a)
-- AAC (.aac)
-- WAV (.wav)
+```
+--device PATH   device mount point (default /Volumes/XTRAINERZ)
+--db PATH       Apple Podcasts MTLibrary.sqlite (default: auto-detect)
+--limit N       how many recent episodes to list (default 25)
+--no-speedup    copy audio as-is instead of converting to 2x
+```
 
-## Troubleshooting
+`PODCAST_SYNC_DEVICE` and `PODCAST_SYNC_DB` environment variables work too.
 
-- **Device not found**: Ensure XTRAINERZ is connected and mounted as "XTRAINERZ"
-- **No podcasts found**: Check that Apple Podcasts has downloaded episodes
-- **Database not found**: Run `python test_podcasts.py` to verify database access
-- **Permission errors**: Ensure you have read access to Apple Podcasts database and write access to device
+## Auto-open when you plug in the device
 
-## Database Location
+```bash
+./autolaunch/install.sh
+```
 
-Apple Podcasts stores data in:
-- `~/Library/Group Containers/[podcasts-container]/Documents/MTLibrary.sqlite`
-- Or: `~/Library/Containers/com.apple.podcasts/Data/Documents/MTLibrary.sqlite`
+This installs a per-user LaunchAgent that opens the sync app in a Terminal
+window whenever the XTRAINERZ mounts. Remove it with
+`./autolaunch/install.sh --uninstall`.
 
-The tool automatically searches for the correct location.
+## How the sync works
 
-## Notes
+1. Files you marked are deleted from the device.
+2. New episodes are (optionally) converted to 2x speed and copied into a
+   staging folder on the device.
+3. Everything that remains is re-written into `Podcasts/` in your chosen
+   order — same-volume renames, so it's fast. Files get `NN_` name prefixes,
+   and because each directory entry is recreated in sequence, players that use
+   FAT order (like the XTRAINERZ) also play in that order. Audio files found
+   elsewhere on the device are consolidated into `Podcasts/`.
+4. Writes are flushed, then you can eject.
 
-- The tool reads from Apple Podcasts SQLite database
-- Files are copied, not moved (originals remain in Apple Podcasts)
-- Device is safely unmounted after sync completion
-- Default behavior is to remove existing files unless explicitly kept
+Interrupted syncs are safe to re-run: leftover staging folders are cleaned up
+on the next sync.
+
+## Development / troubleshooting
+
+- `python3 test_podcast_sync.py` — unit tests (run anywhere, no device needed)
+- `python3 test_podcasts.py` — diagnostic that checks Apple Podcasts database
+  access
+- `podcast_sync.log` — written next to the app on each run
+- You can point the app at a fake device folder and database for testing:
+  `python3 podcast_sync.py --device /tmp/fake-device --db /tmp/fake.sqlite`
