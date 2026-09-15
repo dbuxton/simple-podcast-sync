@@ -77,6 +77,17 @@ def normalize_key(text: str) -> str:
     return re.sub(r"[^a-z0-9]+", "", text.lower())
 
 
+def decode_output(raw: bytes) -> str:
+    """Decode bytes captured from a subprocess.
+
+    Never decode tool output strictly: ffmpeg echoes the source file's ID3
+    tags to stderr, and those tags are routinely cp1252 mislabelled as UTF-8.
+    A stray byte in an episode's metadata must not take the sync down, so
+    undecodable bytes become U+FFFD instead of raising.
+    """
+    return raw.decode("utf-8", errors="replace")
+
+
 def human_size(num_bytes: float) -> str:
     for unit in ("B", "KB", "MB", "GB"):
         if abs(num_bytes) < 1024 or unit == "GB":
@@ -301,14 +312,13 @@ class Device:
                 result = subprocess.run(
                     ["diskutil", verb, str(self.path)],
                     capture_output=True,
-                    text=True,
                     timeout=60,
                 )
             except (OSError, subprocess.TimeoutExpired) as exc:
                 return False, str(exc)
             if result.returncode == 0:
                 return True, f"Device {verb}ed"
-        return False, result.stderr.strip() or "diskutil failed"
+        return False, decode_output(result.stderr).strip() or "diskutil failed"
 
 
 # --------------------------------------------------------------------------
@@ -484,10 +494,10 @@ class SyncEngine:
                     str(tmp_path),
                 ],
                 capture_output=True,
-                text=True,
             )
             if proc.returncode != 0:
-                tail = proc.stderr.strip().splitlines()[-1] if proc.stderr else "unknown error"
+                stderr = decode_output(proc.stderr).strip()
+                tail = stderr.splitlines()[-1] if stderr else "unknown error"
                 raise SyncError(f"ffmpeg failed: {tail}")
             self._step()
             shutil.copy2(tmp_path, target)

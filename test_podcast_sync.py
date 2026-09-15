@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Unit tests for podcast_sync — run with: python3 test_podcast_sync.py"""
 
+import os
 import shutil
 import tempfile
 import unittest
@@ -152,6 +153,99 @@ class SyncEngineTests(unittest.TestCase):
         self._run(plan)
         self.assertEqual(self._device_files(), ["01_Song.mp3"])
         self.assertFalse(stray_dir.exists())
+
+
+class SpeedupConversionTests(unittest.TestCase):
+    """ffmpeg echoes the source file's ID3 tags to stderr. Those tags are not
+    guaranteed to be UTF-8, so neither is its output."""
+
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp())
+        self.device_path = self.root / "XTRAINERZ"
+        (self.device_path / "Podcasts").mkdir(parents=True)
+        self.library_dir = self.root / "library"
+        self.library_dir.mkdir()
+        self.bin_dir = self.root / "bin"
+        self.bin_dir.mkdir()
+        self.logs = []
+        self._old_path = os.environ["PATH"]
+        os.environ["PATH"] = f"{self.bin_dir}{os.pathsep}{self._old_path}"
+
+    def tearDown(self):
+        os.environ["PATH"] = self._old_path
+        shutil.rmtree(self.root, ignore_errors=True)
+
+    def _fake_ffmpeg(self, exit_code=0):
+        """Stand-in ffmpeg emitting a lone 0xe2 on stderr, as a cp1252 tag does."""
+        script = self.bin_dir / "ffmpeg"
+        script.write_text(
+            "#!/bin/sh\n"
+            "printf 'Metadata:\\n  title : Caf\\342 Talk \\342 Ep 3\\n' >&2\n"
+            'out=""\n'
+            'for a in "$@"; do out="$a"; done\n'
+            f'[ {exit_code} -eq 0 ] && printf converted > "$out"\n'
+            f"exit {exit_code}\n"
+        )
+        script.chmod(0o755)
+
+    def _episode(self, title):
+        path = self.library_dir / f"{title}.mp3"
+        path.write_bytes(b"x" * 100)
+        return Episode(
+            title=title,
+            podcast="Test",
+            path=path,
+            date_added=datetime(2026, 1, 1),
+            size=100,
+        )
+
+    def _run(self, plan):
+        engine = SyncEngine(
+            device=Device(self.device_path),
+            plan=plan,
+            speedup=True,
+            on_log=self.logs.append,
+            on_progress=lambda f: None,
+        )
+        return engine.run()
+
+    def _device_files(self):
+        return sorted(
+            p.name
+            for p in (self.device_path / "Podcasts").iterdir()
+            if p.is_file() and not p.name.startswith(".")
+        )
+
+    def test_non_utf8_ffmpeg_output_does_not_break_sync(self):
+        self._fake_ffmpeg(exit_code=0)
+        plan = [PlanItem(kind="new", episode=self._episode("Cafe Talk"))]
+        result = self._run(plan)
+        self.assertEqual(result.failures, [])
+        self.assertEqual(result.copied, 1)
+        self.assertEqual(self._device_files(), ["01_Cafe_Talk.mp3"])
+
+    def test_non_utf8_ffmpeg_failure_is_reported_not_fatal(self):
+        self._fake_ffmpeg(exit_code=1)
+        good = self._episode("Good One")
+        plan = [PlanItem(kind="new", episode=good)]
+        result = self._run(plan)
+        # ffmpeg genuinely failed: one reported failure, no crash, sync completes.
+        self.assertEqual(result.copied, 0)
+        self.assertEqual(len(result.failures), 1)
+        self.assertIn("ffmpeg failed", result.failures[0])
+
+    def test_eject_reports_non_utf8_diskutil_error(self):
+        """diskutil echoes the volume name; not guaranteed to be UTF-8 either."""
+        script = self.bin_dir / "diskutil"
+        script.write_text(
+            "#!/bin/sh\n"
+            "printf 'Unmount failed for /Volumes/Caf\\342\\n' >&2\n"
+            "exit 1\n"
+        )
+        script.chmod(0o755)
+        ok, message = Device(self.device_path).eject()
+        self.assertFalse(ok)
+        self.assertIn("Unmount failed", message)
 
 
 if __name__ == "__main__":
